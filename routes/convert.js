@@ -71,7 +71,7 @@ function ext(name) {
 
 function safeName(name, fallback = "file") {
   const base = path.basename(String(name || fallback)).replace(/[^\w.-]+/g, "_");
-  const trimmed = base.replace(/^\.+/, "").slice(0, 120);
+  const trimmed = base.replace(/^[.-]+/, "").slice(0, 120);
   return trimmed || fallback;
 }
 
@@ -163,13 +163,35 @@ async function convertWithSoffice(input, outDir, to, sourceFormat) {
   if (!target) {
     throw new Error(`${sourceFormat.toUpperCase()} to ${to.toUpperCase()} is not supported.`);
   }
+  const profileDir = await fs.mkdtemp(path.join(outDir, "lo-profile-"));
   const before = new Set(await fs.readdir(outDir));
-  await run("soffice", ["--headless", "--convert-to", target, "--outdir", outDir, input], {
-    maxBuffer: 16 * 1024 * 1024,
-    timeout: EXEC_TIMEOUT_MS,
-  });
+  try {
+    await run(
+      "soffice",
+      [
+        `-env:UserInstallation=file://${profileDir}`,
+        "--headless",
+        "--convert-to",
+        target,
+        "--outdir",
+        outDir,
+        input,
+      ],
+      {
+        maxBuffer: 16 * 1024 * 1024,
+        timeout: EXEC_TIMEOUT_MS,
+      }
+    );
+  } finally {
+    await fs.rm(profileDir, { recursive: true, force: true }).catch(() => {});
+  }
   const after = await fs.readdir(outDir);
-  const created = after.filter((name) => !before.has(name) && name !== path.basename(input));
+  const created = after.filter(
+    (name) =>
+      !before.has(name) &&
+      name !== path.basename(input) &&
+      !name.startsWith("lo-profile-")
+  );
   const exact = created.find((name) => path.extname(name).slice(1).toLowerCase() === to);
   const outputName = exact || created[0];
   if (!outputName) {
@@ -179,7 +201,7 @@ async function convertWithSoffice(input, outDir, to, sourceFormat) {
 }
 
 async function safeExtractZip(zipPath, extractDir) {
-  const { stdout } = await run("unzip", ["-Z1", zipPath], {
+  const { stdout } = await run("unzip", ["-Z1", "--", zipPath], {
     maxBuffer: 4 * 1024 * 1024,
     timeout: 15_000,
   });
@@ -200,13 +222,14 @@ async function safeExtractZip(zipPath, extractDir) {
       path.isAbsolute(entry) ||
       entry.includes("..") ||
       entry.includes("\\") ||
-      entry.startsWith("~")
+      entry.startsWith("~") ||
+      entry.startsWith("-")
     ) {
       throw new Error("Archive rejected due to unsafe entry path.");
     }
   }
 
-  await run("unzip", ["-q", "-o", zipPath, "-d", extractDir], {
+  await run("unzip", ["-q", "-o", "--", zipPath, "-d", extractDir], {
     maxBuffer: 8 * 1024 * 1024,
     timeout: EXEC_TIMEOUT_MS,
   });
@@ -391,25 +414,44 @@ async function convertOne(file, index, from, to, workDir) {
 
 async function zipFiles(files, target) {
   if (!files.length) throw new Error("No files available to archive.");
-  const cwd = path.dirname(target);
-  const relativePaths = [];
-  for (let i = 0; i < files.length; i += 1) {
-    const targetName = `${i + 1}-${safeName(files[i].name, `file-${i + 1}`)}`;
-    const dest = path.join(cwd, targetName);
-    if (path.resolve(files[i].path) !== path.resolve(dest)) {
-      await fs.copyFile(files[i].path, dest);
+  const stageDir = await fs.mkdtemp(path.join(path.dirname(target), "zip-stage-"));
+  try {
+    const relativePaths = [];
+    for (let i = 0; i < files.length; i += 1) {
+      const targetName = `${i + 1}-${safeName(files[i].name, `file-${i + 1}`)}`;
+      await fs.copyFile(files[i].path, path.join(stageDir, targetName));
+      relativePaths.push(targetName);
     }
-    relativePaths.push(targetName);
+    await run("zip", ["-j", target, "--", ...relativePaths], {
+      cwd: stageDir,
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: EXEC_TIMEOUT_MS,
+    });
+    return target;
+  } finally {
+    await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
   }
-  await run("zip", ["-j", target, ...relativePaths], {
-    cwd,
-    maxBuffer: 16 * 1024 * 1024,
-    timeout: EXEC_TIMEOUT_MS,
-  });
-  return target;
 }
 
-router.post("/", upload.array("files", MAX_FILES), async (req, res) => {
+function handleUpload(req, res, next) {
+  upload.array("files", MAX_FILES)(req, res, (err) => {
+    if (!err) return next();
+    if (err instanceof multer.MulterError) {
+      if (err.code === "LIMIT_FILE_SIZE") {
+        return res.status(413).json({
+          error: `File exceeds the ${(MAX_FILE_SIZE_BYTES / 1024 / 1024).toFixed(0)} MB limit.`,
+        });
+      }
+      if (err.code === "LIMIT_FILE_COUNT") {
+        return res.status(400).json({ error: `Maximum ${MAX_FILES} files per conversion.` });
+      }
+      return res.status(400).json({ error: err.message });
+    }
+    return next(err);
+  });
+}
+
+router.post("/", handleUpload, async (req, res) => {
   const from = String(req.body?.from || "").trim().toLowerCase();
   const to = String(req.body?.to || "").trim().toLowerCase();
   const files = req.files || [];

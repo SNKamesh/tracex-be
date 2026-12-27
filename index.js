@@ -17,6 +17,8 @@ dotenv.config();
 
 const app = express();
 app.disable("x-powered-by");
+// Trust first reverse proxy (Render/Vercel/Nginx) so express-rate-limit uses real client IPs.
+app.set("trust proxy", 1);
 
 initFirebaseAdmin();
 
@@ -26,17 +28,20 @@ const allowedOrigins = rawOrigins
   .split(",")
   .map((origin) => origin.trim())
   .filter(Boolean);
+const allowAllOrigins = allowedOrigins.includes("*");
 
 app.use(securityHeaders);
 app.use(
   cors({
     origin(origin, callback) {
-      if (!origin || allowedOrigins.includes(origin) || allowedOrigins.includes("*")) {
+      if (!origin) return callback(null, true);
+      if (allowAllOrigins || allowedOrigins.includes(origin)) {
         return callback(null, true);
       }
       return callback(null, false);
     },
-    credentials: true,
+    credentials: !allowAllOrigins,
+    exposedHeaders: ["Content-Disposition", "X-Request-Id"],
   })
 );
 
@@ -48,7 +53,7 @@ app.get("/", (_req, res) => {
   res.json({
     status: "online",
     service: "TraceX API",
-    version: "1.1.0",
+    version: "1.1.1",
   });
 });
 

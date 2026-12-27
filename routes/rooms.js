@@ -221,4 +221,95 @@ router.post("/:code/join", verifyUser, async (req, res, next) => {
   }
 });
 
+router.post("/:code/leave", verifyUser, async (req, res, next) => {
+  try {
+    const code = String(req.params.code || "").trim().toUpperCase();
+    if (!/^[A-Z0-9]{4,10}$/.test(code)) {
+      return res.status(400).json({ success: false, error: "Invalid session code." });
+    }
+    const db = getDb();
+    await db.collection("studyRooms").doc(code).update({
+      participants: admin.firestore.FieldValue.arrayRemove(req.user.uid),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    return res.json({ success: true });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post("/:code/lock", verifyUser, async (req, res, next) => {
+  try {
+    const code = String(req.params.code || "").trim().toUpperCase();
+    const db = getDb();
+    const ref = db.collection("studyRooms").doc(code);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ success: false, error: "Room not found." });
+    if (snap.data()?.hostUid !== req.user.uid) {
+      return res.status(403).json({ success: false, error: "Only the host can lock or unlock this room." });
+    }
+    const locked = Boolean(req.body?.locked);
+    await ref.update({ locked, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+    return res.json({ success: true, locked });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post("/:code/block", verifyUser, async (req, res, next) => {
+  try {
+    const code = String(req.params.code || "").trim().toUpperCase();
+    const targetUid = String(req.body?.uid || "").trim();
+    if (!targetUid || targetUid === req.user.uid || targetUid.includes("/")) {
+      return res.status(400).json({ success: false, error: "Invalid target user." });
+    }
+    const db = getDb();
+    const ref = db.collection("studyRooms").doc(code);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ success: false, error: "Room not found." });
+    if (snap.data()?.hostUid !== req.user.uid) {
+      return res.status(403).json({ success: false, error: "Only the host can block users." });
+    }
+    await ref.update({
+      blockedUsers: admin.firestore.FieldValue.arrayUnion(targetUid),
+      participants: admin.firestore.FieldValue.arrayRemove(targetUid),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    return res.json({ success: true });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post("/:code/wallpaper", verifyUser, async (req, res, next) => {
+  try {
+    const code = String(req.params.code || "").trim().toUpperCase();
+    const wallpaper = String(req.body?.wallpaper || "").trim();
+    if (!APPROVED_WALLPAPERS.has(wallpaper)) {
+      return res.status(400).json({ success: false, error: "Wallpaper is not in the approved list." });
+    }
+    const db = getDb();
+    const ref = db.collection("studyRooms").doc(code);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ success: false, error: "Room not found." });
+    if (snap.data()?.hostUid !== req.user.uid) {
+      return res.status(403).json({ success: false, error: "Only the host can change the room wallpaper." });
+    }
+    const userDoc = await db.collection("users").doc(req.user.uid).get();
+    const tier = String(userDoc.data()?.subscriptionTier || "freemium").toLowerCase();
+    const proOnly = new Set(["library-night", "minimal-desk"]);
+    const supremeOnly = new Set(["alpine-dawn", "obsidian-grid"]);
+    if (supremeOnly.has(wallpaper) && tier !== "supreme") {
+      return res.status(403).json({ success: false, error: "This wallpaper requires Supreme tier." });
+    }
+    if (proOnly.has(wallpaper) && tier !== "pro" && tier !== "supreme") {
+      return res.status(403).json({ success: false, error: "This wallpaper requires Pro or Supreme tier." });
+    }
+    await ref.update({ wallpaper, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+    return res.json({ success: true, wallpaper });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 export default router;
